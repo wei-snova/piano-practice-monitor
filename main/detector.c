@@ -11,6 +11,10 @@
 #define FLOOR_MIN_DB   -90.0f
 #define ABS_MIN_DB     -65.0f   /* never call anything quieter than this "loud" */
 #define PITCH_TOL       0.04f   /* 4 % counts as the same note */
+#define LOW_HARM_MIN    0.50f   /* lower than the main check: the longest strings are
+                                 * inharmonic and rarely score above 0.7 */
+#define LOW_ATTACK_DB   6.0f    /* level jump that counts as a key being struck */
+#define LOW_HOLD_HOPS   125     /* ~4 s after a strike; steady hum never gets one */
 
 void det_default_params(det_params_t *p)
 {
@@ -117,6 +121,29 @@ static float yin(const float *x, float *f0_out)
     return h;
 }
 
+/* Periodicity of the long low-rate frame over the 25-62.5 Hz range only. */
+static float yin_low(const float *x, float *f0_out)
+{
+    float running = 0.0f;
+    float deepest = 1.0f;
+    int best = DET_LOW_TAU_MIN;
+    for (int tau = 1; tau <= DET_LOW_TAU_MAX; tau++) {
+        float s = 0.0f;
+        for (int j = 0; j < DET_LOW_WIN; j++) {
+            float diff = x[j] - x[j + tau];
+            s += diff * diff;
+        }
+        running += s;
+        float c = (running > 0.0f) ? s * (float)tau / running : 1.0f;
+        if (tau >= DET_LOW_TAU_MIN && c < deepest) {
+            deepest = c;
+            best = tau;
+        }
+    }
+    *f0_out = (float)DET_LOW_FS / (float)best;
+    return 1.0f - deepest;
+}
+
 static bool same_note(float a, float b)
 {
     if (a <= 0.0f || b <= 0.0f) {
@@ -139,6 +166,20 @@ void det_push(detector_t *d, const float *hop, det_out_t *out)
     memcpy(d->frame + DET_FRAME - DET_HOP, hop, DET_HOP * sizeof(float));
     if (d->filled < DET_FRAME) {
         d->filled += DET_HOP;
+    }
+
+    /* long low-rate copy of the audio for the low-note check */
+    memmove(d->low_frame, d->low_frame + DET_LOW_HOP,
+            (DET_LOW_FRAME - DET_LOW_HOP) * sizeof(float));
+    for (int i = 0; i < DET_LOW_HOP; i++) {
+        float sum = 0.0f;
+        for (int k = 0; k < DET_LOW_DEC; k++) {
+            sum += hop[i * DET_LOW_DEC + k];
+        }
+        d->low_frame[DET_LOW_FRAME - DET_LOW_HOP + i] = sum / DET_LOW_DEC;
+    }
+    if (d->low_filled < DET_LOW_FRAME) {
+        d->low_filled += DET_LOW_HOP;
     }
 
     memset(out, 0, sizeof(*out));
@@ -193,6 +234,33 @@ void det_push(detector_t *d, const float *hop, det_out_t *out)
         d->last_f0 = 0.0f;
     }
     bool musical = harmonic && d->stable_run >= d->p.stable_hops;
+
+    /* A struck key opens a short window for the low-note check. Needing the
+     * strike keeps steady hum out: mains and fridge hum sit in this range. */
+    float past_level = d->level_hist[d->level_idx];
+    d->level_hist[d->level_idx] = level_db;
+    d->level_idx = (d->level_idx + 1) % DET_LOW_ATTACK_HOPS;
+    if (loud && level_db - past_level >= LOW_ATTACK_DB) {
+        d->low_hold = LOW_HOLD_HOPS;
+    } else if (d->low_hold > 0) {
+        d->low_hold--;
+    }
+
+    bool low_pitched = false;
+    if (loud && !harmonic && d->low_hold > 0 && d->low_filled >= DET_LOW_FRAME) {
+        float low_f0 = 0.0f;
+        low_pitched = yin_low(d->low_frame, &low_f0) >= LOW_HARM_MIN;
+        if (low_pitched) {
+            d->low_stable_run = same_note(low_f0, d->low_last_f0) ? d->low_stable_run + 1 : 0;
+            d->low_last_f0 = low_f0;
+        }
+    }
+    if (!low_pitched) {
+        d->low_stable_run = 0;
+        d->low_last_f0 = 0.0f;
+    }
+    /* Counts as music only. f0 stays 0, so the classifier's vote is unchanged. */
+    musical = musical || d->low_stable_run >= d->p.stable_hops;
 
     /* noise floor: drops quickly, rises slowly and never during music */
     if (level_db < d->floor_db) {

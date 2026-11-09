@@ -28,6 +28,19 @@ extern "C" {
 #define DET_WIN       (DET_FRAME - DET_TAU_MAX)  /* YIN integration window  */
 #define DET_RING      94                         /* ~3 s of hops            */
 
+/* Second, slower pitch check for piano keys below the range above (A0 = 27.5 Hz).
+ * Those periods do not fit the main frame, so it looks at a longer stretch of
+ * audio at a quarter of the sample rate, which also drops the out-of-tune
+ * upper partials of the longest strings. */
+#define DET_LOW_DEC     4                        /* 8 kHz -> 2 kHz          */
+#define DET_LOW_FS      (DET_FS / DET_LOW_DEC)
+#define DET_LOW_HOP     (DET_HOP / DET_LOW_DEC)
+#define DET_LOW_FRAME   (DET_LOW_FS / 8)         /* 125 ms                  */
+#define DET_LOW_TAU_MIN (DET_LOW_FS * 2 / 125)   /* 62.5 Hz: main range ends */
+#define DET_LOW_TAU_MAX (DET_LOW_FS / 25)        /* 25 Hz, just under A0    */
+#define DET_LOW_WIN     (DET_LOW_FRAME - DET_LOW_TAU_MAX)
+#define DET_LOW_ATTACK_HOPS 6                    /* ~190 ms to see a note strike */
+
 typedef struct {
     float sens_db;        /* how far above the noise floor counts as "loud" (dB) */
     float harm_min;       /* minimum harmonicity (0..1) for a musical frame      */
@@ -55,6 +68,13 @@ typedef struct {
     float floor_db;
     float last_f0;
     int   stable_run;
+    float low_frame[DET_LOW_FRAME];
+    int   low_filled;
+    float low_last_f0;
+    int   low_stable_run;
+    int   low_hold;       /* hops left in which a low note may be accepted */
+    float level_hist[DET_LOW_ATTACK_HOPS];
+    int   level_idx;
     uint8_t ring[DET_RING];
     int   ring_idx;
     int   ring_sum;

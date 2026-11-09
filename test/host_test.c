@@ -17,7 +17,7 @@
 
 static double frand(void) { return (double)rand() / RAND_MAX * 2.0 - 1.0; }
 
-typedef enum { SIG_SILENCE, SIG_NOISE, SIG_CELLO, SIG_PIANO, SIG_SPEECH, SIG_PIANO_FAST } sig_t2;
+typedef enum { SIG_SILENCE, SIG_NOISE, SIG_CELLO, SIG_PIANO, SIG_SPEECH, SIG_PIANO_FAST, SIG_LOW_PIANO, SIG_HUM } sig_t2;
 
 /* generator state */
 static double ph[4];
@@ -90,6 +90,19 @@ static double gen(sig_t2 s, double t, double noise_amp)
         }
         break;
     }
+    case SIG_LOW_PIANO: { /* bottom key A0: weak fundamental, stretched partials, struck every 1.5 s */
+        note_t += dt;
+        if (note_t > 1.5) note_t = 0;
+        for (int n = 1; n <= 12; n++) {
+            double f = 27.5 * n * sqrt(1.0 + 0.0003 * n * n);
+            v += sin(2 * M_PI * f * t) * (n == 1 ? 0.1 : 1.0 / n);
+        }
+        v *= 0.2 * exp(-note_t / 1.2) * (note_t < 0.01 ? note_t / 0.01 : 1.0);
+        break;
+    }
+    case SIG_HUM: /* steady low hum, such as a fridge or transformer */
+        v = 0.1 * (sin(2 * M_PI * 40 * t) + 0.5 * sin(2 * M_PI * 80 * t));
+        break;
     }
     return v + noise_amp * frand();
 }
@@ -98,7 +111,7 @@ typedef struct { sig_t2 sig; double secs; } seg_t;
 
 static const char *sname(sig_t2 s)
 {
-    const char *n[] = {"silence", "room noise", "cello", "piano chords", "speech", "fast piano"};
+    const char *n[] = {"silence", "room noise", "cello", "piano chords", "speech", "fast piano", "low piano", "steady hum"};
     return n[s];
 }
 
@@ -170,6 +183,17 @@ int main(void)
     expect("noisy: cello active > 80 %", res[2] > 0.80);
     expect("noisy: piano chords active > 80 %", res[3] > 0.80);
     expect("noisy: speech active < 10 %", res[5] < 0.10);
+
+    printf("\nLowest piano keys, below the main pitch range\n");
+    {
+        double mf;
+        double low = run_signal(SIG_LOW_PIANO, 30, 0.002, &mf);
+        printf("  %-13s active %5.1f %%   musical frames %5.1f %%\n", sname(SIG_LOW_PIANO), low * 100, mf * 100);
+        double hum = run_signal(SIG_HUM, 30, 0.002, &mf);
+        printf("  %-13s active %5.1f %%   musical frames %5.1f %%\n", sname(SIG_HUM), hum * 100, mf * 100);
+        expect("low piano active > 90 %", low > 0.90);
+        expect("steady hum never active", hum < 0.01);
+    }
 
     printf("\nSession scenario: 30s silence, 3m cello, 40s pause, 2m piano, 3m silence\n");
     seg_t plan[] = {{SIG_SILENCE, 30}, {SIG_CELLO, 180}, {SIG_SILENCE, 40}, {SIG_PIANO, 120}, {SIG_SILENCE, 180}};
